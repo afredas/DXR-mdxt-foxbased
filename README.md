@@ -1,21 +1,19 @@
-# dxr-foxhound
+# dxr-mdxt-foxhound
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox Series title
+A fork of [foxhound](https://github.com/readmet3xt-lab/foxhound), a compatibility layer that runs an Xbox Series title
 natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
-> title. foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
-> NVIDIA or AMD. Official downloads come only from this repository's
-> [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
-> not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
+> title. dxr-mdxt-foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
+> NVIDIA or AMD.
 
 ## Quick start: the ready-made program
 
-No tools, no build, no AI assistant. You need your own copy of the title and about 10 minutes.
+No tools, no build. You need your own copy of the title and about 10 minutes.
 
-1. Download `foxhound-windows-x64.zip` from the [latest release](https://github.com/readmet3xt-lab/foxhound/releases)
+1. Download the latest release
    and unpack it anywhere. It holds `Foxhound.exe` (the launcher), `victory.exe` (the layer), a README and the
    licence. Nothing of the title and nothing of NVIDIA's is in it.
 2. Start `Foxhound.exe`. Windows may warn about an unknown publisher (the programs are not signed): "More info",
