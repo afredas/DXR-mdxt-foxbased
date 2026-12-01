@@ -479,10 +479,14 @@ namespace Foxhound
                     new string[] { "light", "nopatches" },
                     new string[] { "With its light (dark patches can show)", "No dark patches (darker water, faster)" },
                     "The water's see-through light is made tile by tile by two of the game's programs whose translation for NVIDIA cards leaves some tiles black: dark patches around boats, people and floating objects. Leaving them out removes every patch and about 15 ms of the card's work a frame in water scenes, and the water looks darker and bluer (no teal glow). A real fix of the translation would bring the light back without the patches."),
-                new Opt("ambient", "Dark areas", false, "0.8",
-                    new string[] { "0.6", "0.8", "1.0", "1.3", "1.6" },
-                    new string[] { "Darker (0.6)", "As tested (0.8)", "Brighter (1.0)", "Bright (1.3)", "Brightest (1.6)" },
-                    "Ray tracing is off: an estimate stands in for the light that reaches rooms and shadows indirectly. This is the share of that estimate that is used; a higher value lifts dark rooms and shadows."),
+                new Opt("raytracing", "Ray tracing", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Off (ambient estimate only)", "On (real DXR ray tracing with BVH builder)" },
+                    "Enables the title's ray tracing: builds BVHs on the host CPU and uses DXR for traversal. Off: only the ambient estimate (see Ray tracing quality). On: full indirect light, shadows and reflections from the title's ray tracing programs. Requires restart."),
+                new Opt("ambient", "Ray tracing quality", false, "mid",
+                    new string[] { "off", "low", "mid", "high", "ultra" },
+                    new string[] { "Off (no indirect light)", "Low (minimal ambient estimate)", "Medium (balanced ambient)", "High (strong ambient)", "Ultra (full ambient estimate)" },
+                    "When ray tracing is off, this chooses how the indirect light estimate is applied. Off: completely dark interiors and shadows. Low: minimal lift. Mid: balanced. High: strong. Ultra: full estimate. With ray tracing on, this is ignored."),
                 new Opt("fps", "Frame rate", false, "title",
                     new string[] { "title", "40", "60" },
                     new string[] { "30 fps (the title's own)", "40 fps (experimental)", "60 fps (up to 60; uneven in busy scenes)" },
@@ -597,7 +601,26 @@ namespace Foxhound
             // (auto was "on demand under 11 GB" until 2026-11-28: on a 6 GB card it left the opening's textures and
             // models missing, ~19,600 waiting; off, as the layer's default, they load)
             if (textures == "ondemand") env["VICTORY_LEVELS_ON_DEMAND"] = "1";
-            env["VICTORY_AMBIENT"] = s.Get("ambient", "0.8");
+            // Ray tracing: when on, enable the BVH builder and DXR traversal; ambient estimate is disabled.
+            string rt = s.Get("raytracing", "off");
+            if (rt == "on")
+            {
+                env["VICTORY_BVH_BUILDER"] = "1";
+                env["VICTORY_AMBIENT"] = "0";
+            }
+            else
+            {
+                // Ray tracing off: use ambient estimate based on quality setting.
+                string ambientQuality = s.Get("ambient", "mid");
+                string ambientValue;
+                if (ambientQuality == "off") ambientValue = "0";
+                else if (ambientQuality == "low") ambientValue = "0.3";
+                else if (ambientQuality == "mid") ambientValue = "0.5";
+                else if (ambientQuality == "high") ambientValue = "0.8";
+                else if (ambientQuality == "ultra") ambientValue = "1.0";
+                else ambientValue = "0.5";
+                env["VICTORY_AMBIENT"] = ambientValue;
+            }
             env["VICTORY_DISPLAY"] = s.Get("display", "fullscreen");
             // Water without its tiled light (the two programs that leave black tiles on NVIDIA).
             if (s.Get("water", "light") == "nopatches") env["VICTORY_LEAVE_OUT"] = env["VICTORY_LEAVE_OUT"] + ",5dc3b25986622949,6f225b641c5b0708";

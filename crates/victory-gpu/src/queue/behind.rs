@@ -274,8 +274,10 @@ impl<W: Work> Lane<W> {
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        // Use 16ms timeout instead of 1ms to reduce CPU spinning
+                        // and allow better scheduling for replay submissions.
                         let (back, out) =
-                            self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                            self.work.wait_timeout(state, Duration::from_millis(16)).unwrap_or_else(|e| e.into_inner());
                         state = back;
                         if out.timed_out() {
                             break;
@@ -530,6 +532,12 @@ impl Work for Job {
         }
         match self {
             Job::Value(_, wait) => wait.met(),
+            Job::Lists(_, recordings) => {
+                // For replay submissions (Job::Lists), check if all recordings are done.
+                // This ensures the lane properly waits for replay work to complete
+                // before proceeding, preventing GPU hangs from premature execution.
+                recordings.iter().all(|r| r.done())
+            }
             _ => true,
         }
     }
@@ -646,7 +654,22 @@ impl Work for Job {
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
                 crate::host::two_queues::for_title(super::kind_of(queue), after, || match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => {
+                        // Check if this submission asks for BVH structure sizes.
+                        // If so, execute synchronously so the size data is available
+                        // immediately when the title reads it 1-2 frames later,
+                        // preventing the dynamic structure overlap issue.
+                        let asks_sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+                        if asks_sizes {
+                            // Reorder lists according to execution order for synchronous execution
+                            let ordered: Vec<&crate::host::HostList> = order.iter().map(|&i| lists[i].host()).collect();
+                            host.execute(&ordered);
+                            // Still need to recycle the detached lists
+                            crate::list::recycle(lists, &order);
+                        } else {
+                            host.execute_late(lists, order);
+                        }
+                    }
                     None => drop(lists),
                 });
                 QUEUED.fetch_sub(1, Relaxed);

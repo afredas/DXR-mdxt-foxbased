@@ -86,7 +86,29 @@ impl Worker {
         unsafe {
             if self.fence.GetCompletedValue() < value {
                 self.fence.SetEventOnCompletion(value, self.event)?;
-                WaitForSingleObject(self.event, INFINITE);
+                // Use finite timeout (100ms) instead of INFINITE to detect GPU hangs/TDR.
+                // If the GPU hangs, WaitForSingleObject would block forever with INFINITE.
+                // With a timeout, we can periodically check GetDeviceRemovedReason().
+                loop {
+                    let result = WaitForSingleObject(self.event, 100);
+                    match result.0 {
+                        0 => break, // WAIT_OBJECT_0 - event signaled
+                        258 => {    // WAIT_TIMEOUT
+                            // Check if device was removed (TDR, driver crash, etc.)
+                            if self.device.GetDeviceRemovedReason().is_err() {
+                                return Err(windows::core::Error::new(
+                                    windows::Win32::Foundation::E_FAIL.0,
+                                    "GPU device removed (likely TDR or driver crash)".into(),
+                                ));
+                            }
+                            // Continue waiting
+                        }
+                        _ => {
+                            // WAIT_FAILED or other error
+                            return Err(windows::core::Error::from_win32());
+                        }
+                    }
+                }
             }
             self.device.GetDeviceRemovedReason()
         }
