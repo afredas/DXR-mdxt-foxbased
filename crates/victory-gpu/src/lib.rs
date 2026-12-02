@@ -36,6 +36,8 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+#[cfg(windows)]
+mod fileback;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -54,6 +56,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod hwrt;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -104,6 +108,7 @@ mod upload;
 mod watch;
 #[cfg(windows)]
 mod texback;
+mod zlib;
 
 #[cfg(windows)]
 pub use host::on_failure;

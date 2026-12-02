@@ -38,6 +38,9 @@ impl Cache {
         let root = root.into();
         victory_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
+        let root = std::fs::canonicalize(&root)
+            .with_context(|| format!("resolving {}", root.display()))?;
+        victory_core::ensure_outside_repo(&root)?;
         Ok(Cache { root })
     }
 
@@ -135,6 +138,15 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(std::fs::read(&a).unwrap(), b"ABC");
         assert_eq!(conv.runs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn open_canonicalizes_the_cache_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("cache");
+        let cache = Cache::open(root.join("..").join("cache")).unwrap();
+
+        assert_eq!(cache.root, std::fs::canonicalize(root).unwrap());
     }
 
     #[test]

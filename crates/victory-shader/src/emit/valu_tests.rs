@@ -173,6 +173,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 
     let shader = HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,
@@ -1910,6 +1911,7 @@ fn whole_wave_f64_sum_and_cvt_f32_f64() {
 
     let shader = HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,
@@ -2195,6 +2197,7 @@ fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     .expect("lower");
     let shader = HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,

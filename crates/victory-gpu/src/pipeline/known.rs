@@ -13,17 +13,19 @@
 //! alone and is named in `warm-bad.txt`.
 //!
 //! Two files beside the library, both only ever added to (a torn end is cut
-//! off): `known-shaders.bin` (stage, hash, length, container) and
+//! off): `known-shaders.bin` (stage, hash, length, container; new entries
+//! may hold a zlib-compressed container) and
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use std::os::windows::fs::FileExt;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::PCSTR;
@@ -36,6 +38,87 @@ const PIPELINES: &str = "known-pipelines.bin";
 /// Stages by their number in the files.
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
+/// The high bit of a shader record's stage marks a compressed container.
+const COMPRESSED_SHADER: u8 = 0x80;
+
+#[derive(Clone, Copy)]
+struct ShaderEntry {
+    stage: u8,
+    hash: [u8; 32],
+    /// Where the stored container starts.
+    at: u64,
+    /// The container's size after decompression.
+    raw_len: u32,
+    /// The bytes on disk.
+    stored_len: u32,
+    compressed: bool,
+}
+
+/// Encodes one shader record. The old uncompressed form is kept when
+/// compression would not make the container smaller.
+fn encode_shader_record(stage: u8, hash: &[u8; 32], container: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(37 + container.len());
+    if let Some(packed) = crate::zlib::compress(container) {
+        out.push(stage | COMPRESSED_SHADER);
+        out.extend(hash);
+        out.extend((container.len() as u32).to_le_bytes());
+        out.extend((packed.len() as u32).to_le_bytes());
+        out.extend(packed);
+    } else {
+        out.push(stage);
+        out.extend(hash);
+        out.extend((container.len() as u32).to_le_bytes());
+        out.extend(container);
+    }
+    out
+}
+
+/// Reads one complete shader record in either the old or the compressed form.
+#[cfg(test)]
+fn decode_shader_record(bytes: &[u8]) -> Option<(u8, [u8; 32], Vec<u8>)> {
+    let (&stage, rest) = bytes.split_first()?;
+    let (hash_bytes, rest) = rest.split_first_chunk::<32>()?;
+    let mut hash = [0; 32];
+    hash.copy_from_slice(hash_bytes);
+    let compressed = stage & COMPRESSED_SHADER != 0;
+    let stage = stage & !COMPRESSED_SHADER;
+    if stage >= STAGES.len() as u8 {
+        return None;
+    }
+    let raw_len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+    let rest = &rest[4..];
+    let (stored, rest) = if compressed {
+        let packed_len = u32::from_le_bytes(rest.get(..4)?.try_into().ok()?);
+        let rest = &rest[4..];
+        let packed = rest.get(..packed_len as usize)?;
+        (crate::zlib::decompress(packed, raw_len as usize)?, &rest[packed_len as usize..])
+    } else {
+        let raw = rest.get(..raw_len as usize)?;
+        (raw.to_vec(), &rest[raw_len as usize..])
+    };
+    if !rest.is_empty() || stored.len() != raw_len as usize {
+        return None;
+    }
+    Some((stage, hash, stored))
+}
+
+/// Reads the stored container at `place` without changing a shared cursor.
+fn read_shader_payload(file: &std::fs::File, place: &ShaderEntry) -> Option<Vec<u8>> {
+    let mut stored = vec![0u8; place.stored_len as usize];
+    let mut done = 0;
+    while done < stored.len() {
+        let read = file.seek_read(&mut stored[done..], place.at + done as u64).ok()?;
+        if read == 0 {
+            return None;
+        }
+        done += read;
+    }
+    if place.compressed {
+        crate::zlib::decompress(&stored, place.raw_len as usize)
+    } else {
+        Some(stored)
+    }
+}
 
 /// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
 fn on() -> bool {
@@ -108,11 +191,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
         entry.push(stage);
         entry.extend(hash);
         if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            book.new[0].extend(encode_shader_record(stage, &hash, &s.container));
         }
     }
     entry.push(u8::from(graphics.is_some()));
@@ -148,25 +227,61 @@ fn flush() {
     tracing::info!(pipelines = added, "title pipelines written down");
 }
 
-/// Calls `f` with each container's stage, hash, place and length; where the
-/// last whole one ends.
-fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+/// Calls `f` with each shader record; where the last whole one ends.
+fn walk_shader_entries(dir: &Path, mut f: impl FnMut(ShaderEntry)) -> u64 {
     let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return 0 };
     let len = file.metadata().map_or(0, |m| m.len());
     let mut file = std::io::BufReader::new(file);
     let mut at = 0;
-    let mut head = [0u8; 37];
-    while file.read_exact(&mut head).is_ok() {
-        let size = u32::from_le_bytes([head[33], head[34], head[35], head[36]]);
-        if at + 37 + u64::from(size) > len || file.seek_relative(i64::from(size)).is_err() {
+    let mut stage = [0u8; 1];
+    while file.read_exact(&mut stage).is_ok() {
+        let compressed = stage[0] & COMPRESSED_SHADER != 0;
+        let real_stage = stage[0] & !COMPRESSED_SHADER;
+        if real_stage >= STAGES.len() as u8 {
             break;
         }
         let mut hash = [0; 32];
-        hash.copy_from_slice(&head[1..33]);
-        f(head[0], hash, at + 37, size);
-        at += 37 + u64::from(size);
+        if file.read_exact(&mut hash).is_err() {
+            break;
+        }
+        let mut raw_len = [0u8; 4];
+        if file.read_exact(&mut raw_len).is_err() {
+            break;
+        }
+        let raw_len = u32::from_le_bytes(raw_len);
+        let mut packed_len = raw_len;
+        if compressed {
+            let mut size = [0u8; 4];
+            if file.read_exact(&mut size).is_err() {
+                break;
+            }
+            packed_len = u32::from_le_bytes(size);
+        }
+        let payload_at = at + 1 + 32 + 4 + if compressed { 4 } else { 0 };
+        let end = payload_at + u64::from(packed_len);
+        if end > len {
+            break;
+        }
+        if file.seek_relative(i64::from(packed_len)).is_err() {
+            break;
+        }
+        f(ShaderEntry {
+            stage: real_stage,
+            hash,
+            at: payload_at,
+            raw_len,
+            stored_len: packed_len,
+            compressed,
+        });
+        at = end;
     }
     at
+}
+
+/// Calls `f` with each container's stage, hash, place and uncompressed
+/// length; where the last whole one ends.
+fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
+    walk_shader_entries(dir, |entry| f(entry.stage, entry.hash, entry.at, entry.raw_len))
 }
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
@@ -223,10 +338,10 @@ pub fn use_translations(dir: PathBuf) {
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
     let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| {
-        places.insert(hash, (stage, at, len));
+    walk_shader_entries(dir, |entry| {
+        places.insert(entry.hash, entry);
     });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return };
     let wanted: HashSet<usize> = which.iter().copied().collect();
     let mut entries = HashMap::new();
     walk_pipelines(dir, |n, bytes| {
@@ -234,12 +349,48 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             entries.insert(n, bytes.to_vec());
         }
     });
+
+    // Read the selected shader containers concurrently. `seek_read` gives
+    // every worker its own file position, so no cursor is shared between
+    // them and the old one-file/seek path cannot race.
+    let mut needed = Vec::new();
+    let mut seen = HashSet::new();
+    for entry in entries.values() {
+        for hash in pipeline_hashes(entry) {
+            if seen.insert(hash) && places.contains_key(&hash) {
+                needed.push(hash);
+            }
+        }
+    }
+    let containers = Mutex::new(HashMap::new());
+    if !needed.is_empty() {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16)
+            .min(needed.len());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    let mut local = HashMap::new();
+                    loop {
+                        let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(hash) = needed.get(at) else { break };
+                        let Some(place) = places.get(hash) else { continue };
+                        if let Some(container) = read_shader_payload(&file, place) {
+                            local.insert(*hash, container);
+                        }
+                    }
+                    if !local.is_empty() {
+                        containers.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+                    }
+                });
+            }
+        });
+    }
+    let containers = containers.into_inner().unwrap_or_else(|e| e.into_inner());
     let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
+        containers.get(hash).cloned()
     };
     for n in which {
         let Some(entry) = entries.get(n) else { continue };
@@ -250,6 +401,21 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// The shader hashes named by a pipeline record.
+fn pipeline_hashes(entry: &[u8]) -> Vec<[u8; 32]> {
+    let Some(rest) = entry.get(16..) else { return Vec::new() };
+    let Some((&count, mut rest)) = rest.split_first() else { return Vec::new() };
+    let mut hashes = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+        rest = after;
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        hashes.push(hash);
+    }
+    hashes
 }
 
 #[allow(clippy::type_complexity)]
@@ -423,6 +589,44 @@ impl GraphicsState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_compressed_shader_record_stays_readable_and_the_old_one_does_too() {
+        let hash = [0x5au8; 32];
+        let raw = vec![0x33u8; 64 << 10];
+        let compressed = encode_shader_record(5, &hash, &raw);
+        assert_ne!(compressed[0] & 0x80, 0, "the compressed form is marked");
+        assert_eq!(decode_shader_record(&compressed), Some((5, hash, raw)));
+
+        let mut legacy = Vec::new();
+        legacy.push(5);
+        legacy.extend(hash);
+        legacy.extend((9u32).to_le_bytes());
+        legacy.extend([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(decode_shader_record(&legacy), Some((5, hash, vec![1, 2, 3, 4, 5, 6, 7, 8, 9])));
+        assert_eq!(decode_shader_record(&legacy[..legacy.len() - 1]), None);
+    }
+
+    #[test]
+    fn shader_records_can_be_read_concurrently_without_a_shared_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = [0x11u8; 32];
+        let raw = vec![0x77u8; 128 << 10];
+        std::fs::write(dir.path().join(SHADERS), encode_shader_record(2, &hash, &raw)).unwrap();
+        let mut places = Vec::new();
+        walk_shader_entries(dir.path(), |place| places.push(place));
+        assert_eq!(places.len(), 1);
+        let file = std::fs::File::open(dir.path().join(SHADERS)).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..32 {
+                        assert_eq!(read_shader_payload(&file, &places[0]).as_deref(), Some(raw.as_slice()));
+                    }
+                });
+            }
+        });
+    }
 
     #[test]
     fn a_state_comes_back_as_it_was() {

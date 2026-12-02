@@ -16,6 +16,8 @@
 #![allow(dead_code)]
 #[path = "../src/replay/wire.rs"]
 mod wire;
+#[path = "../src/zlib.rs"]
+mod zlib;
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};

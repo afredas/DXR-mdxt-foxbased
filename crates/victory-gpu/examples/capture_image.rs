@@ -12,6 +12,8 @@
 #![allow(dead_code)]
 #[path = "../src/replay/wire.rs"]
 mod wire;
+#[path = "../src/zlib.rs"]
+mod zlib;
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use wire::*;

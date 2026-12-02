@@ -2109,7 +2109,7 @@ impl Player {
         report: &mut Report,
         clamps: &[Vec<Clamp>],
     ) -> Vec<Vec<Vec<Cmd>>> {
-        let skip: HashSet<u32> = self
+        let skip_pipelines: HashSet<u32> = self
             .frame
             .pipelines
             .iter()
@@ -2126,7 +2126,7 @@ impl Player {
         if !o.skip_shaders.is_empty() {
             report
                 .notes
-                .push(format!("{} pipelines match --skip-shader", skip.len()));
+                .push(format!("{} pipelines match --skip-shader", skip_pipelines.len()));
         }
         let mut hash = self.pipelines_named(COMPARE);
         hash.extend(self.pipelines_named(COMPARE_BATCH));
@@ -2146,14 +2146,14 @@ impl Player {
         let mut out = Vec::new();
         // `VICTORY_REPLAY_SKIP=<list>,<list>`: these lists run their barriers alone, so what
         // they draw keeps the contents it had at the frame's start (or `VICTORY_REPLAY_WHITE`).
-        let skip: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
+        let skip_lists: HashSet<u32> = std::env::var("VICTORY_REPLAY_SKIP").map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect()).unwrap_or_default();
         for s in &self.frame.submits {
             let mut lists = Vec::new();
             for &l in s.lists.iter().filter(|&&l| l != MISSING) {
                 let mut cmds = self.commands[l as usize].clone();
                 let here = place;
                 place += 1;
-                if skip.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
+                if skip_lists.contains(&here) || o.only.is_some_and(|(from, to)| here < from || here > to) {
                     lists.push(edit::barriers_only(cmds));
                     continue;
                 }
@@ -2188,8 +2188,8 @@ impl Player {
                     }
                 }
                 let mut n;
-                if !skip.is_empty() {
-                    (cmds, n) = edit::skip_pipelines(cmds, &skip);
+                if !skip_pipelines.is_empty() {
+                    (cmds, n) = edit::skip_pipelines(cmds, &skip_pipelines);
                     skipped += n;
                 }
                 if o.skip_hash_passes {
@@ -2217,7 +2217,7 @@ impl Player {
                 report.notes.push(format!("--batch-clamps failed: {e:#}"));
             }
         }
-        if !skip.is_empty() {
+        if !skip_pipelines.is_empty() {
             report
                 .notes
                 .push(format!("--skip-shader left out {skipped} commands"));

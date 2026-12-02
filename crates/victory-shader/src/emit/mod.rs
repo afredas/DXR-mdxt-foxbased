@@ -283,6 +283,71 @@ pub fn builder_bounds() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
 }
 
+/// VICTORY_HW_RT=1 (off by default; being measured): hardware ray tracing.
+/// The console's traversal loops of the title's ray-tracing compute programs
+/// (image_bvh64_intersect_ray, image_bvh_intersect_ray pairs) are lifted
+/// to DXIL RayQuery on the host GPU's RT cores. Not with
+/// VICTORY_BVH_BUILDER=1: the DLL is replaced, so its builder never runs;
+/// with both set hardware ray tracing is kept and VICTORY_BVH_BUILDER is
+/// made off at load, before anything reads it.
+pub fn hw_rt() -> bool {
+    #[cfg(test)]
+    thread_local! {
+        /// A test's choice for [hw_rt], for its thread only.
+        pub(crate) static TEST_HW_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1"))
+}
+
+/// VICTORY_HW_RT_LIFT=0 (diagnostic, #3706; unset or any other value: the
+/// loops are lifted as before): with [hw_rt], no traversal loop is lifted
+/// to RayQuery, so every ray takes the software walk's forced miss
+/// ([bvh_miss]), while the host keeps everything else of the hardware path
+/// (structure building from one in the lifted traversal. The loops are still
+/// found and counted (lifted 0 of N, reason VICTORY_HW_RT_LIFT=0). Part of
+/// the translation: the shader cache keys on it when set to 0.
+pub fn hw_rt_lift() -> bool {
+    #[cfg(test)]
+    thread_local! {
+        /// A test's choice for [hw_rt_lift], for its thread only.
+        pub(crate) static TEST_HW_RT_LIFT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_HW_RT_LIFT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
+}
+
+/// What became of a compute program's ray queries with [hw_rt].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RayQueries {
+    /// Title's structure builder off (VICTORY_BVH_BUILDER=1, the F1 menu's ray
+    /// tracing: then the structures are real and the walk is the title's); and
+    /// always with hardware ray tracing ([hw_rt], VICTORY_HW_RT=1), whose
+    /// loops left unlifted would otherwise walk console structures that are never
+    /// written.
+    pub bvh_miss: bool,
+    /// Queries found and lifted.
+    pub found: [u16; 2],
+    /// Queries lifted to RayQuery.
+    pub lifted: [u16; 2],
+    /// Why the first loop left in software was.
+    pub first_skip: Option<String>,
+}
+
+/// The translation form of a shader cache entry. This file is not part of the
+/// translator's fingerprint (`build.rs`), so a change to `encode` or `decode`
+/// that old entries do not read back right must raise it.
+
+/// The entry form magic bytes.
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a
@@ -480,6 +545,7 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    pub ray_queries: RayQueries,
 }
 
 impl HostShader {
@@ -1171,6 +1237,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+          ray_queries: Default::default(),
     };
     Ok((shader, wave_size))
 }
@@ -2070,6 +2137,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+              ray_queries: Default::default(),
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2082,6 +2150,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+              ray_queries: Default::default(),
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2691,6 +2760,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+              ray_queries: Default::default(),
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2844,6 +2914,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+              ray_queries: Default::default(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3260,6 +3331,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+              ray_queries: Default::default(),
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

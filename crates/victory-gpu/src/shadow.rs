@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+use crate::fileback::MappedStorage;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
@@ -66,7 +67,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<Snapshot>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1647,6 +1648,65 @@ mod relay_tests {
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
+enum Snapshot {
+    Pooled(Vec<u8>),
+    File(MappedStorage),
+}
+
+impl Snapshot {
+    fn new(total: usize) -> Self {
+        Self::new_in(total, sparse_snapshot_min(), &std::env::temp_dir())
+    }
+
+    fn new_in(total: usize, sparse_min: usize, folder: &std::path::Path) -> Self {
+        if total >= sparse_min
+            && let Ok(storage) = MappedStorage::new(folder, total)
+            && storage.sparse()
+        {
+            return Self::File(storage);
+        }
+        Self::Pooled(pooled(total))
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        match self {
+            Self::Pooled(bytes) => bytes.as_ptr(),
+            Self::File(storage) => storage.as_ptr(),
+        }
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self {
+            Self::Pooled(bytes) => bytes.as_mut_ptr(),
+            Self::File(storage) => storage.as_mut_ptr(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Pooled(bytes) => bytes.capacity(),
+            Self::File(storage) => storage.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_sparse(&self) -> bool {
+        matches!(self, Self::File(storage) if storage.sparse())
+    }
+}
+
+fn sparse_snapshot_min() -> usize {
+    static MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_SPARSE_SNAPSHOT_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1 << 20))
+            .unwrap_or(64 << 20)
+    })
+}
+
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
@@ -1685,7 +1745,10 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
-fn give_back(v: Vec<u8>) {
+fn give_back(snapshot: Snapshot) {
+    let Snapshot::Pooled(v) = snapshot else {
+        return;
+    };
     const KEPT: usize = 512 << 20;
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
@@ -1702,6 +1765,30 @@ fn give_back(v: Vec<u8>) {
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_storage_tests {
+    use super::*;
+
+    #[test]
+    fn a_large_snapshot_uses_sparse_file_backing() {
+        let folder = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot::new_in(64 << 20, 64 << 20, folder.path());
+
+        assert!(matches!(snapshot, Snapshot::File(_)));
+        assert!(snapshot.is_sparse());
+        assert_eq!(snapshot.len(), 64 << 20);
+    }
+
+    #[test]
+    fn a_small_snapshot_stays_in_the_pool() {
+        let folder = tempfile::tempdir().unwrap();
+        let snapshot = Snapshot::new_in(1024, 64 << 20, folder.path());
+
+        assert!(matches!(snapshot, Snapshot::Pooled(_)));
+        assert_eq!(snapshot.len(), 1024);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -3938,7 +4025,7 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| Snapshot::new(total));
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -4246,8 +4333,8 @@ impl Shadow {
             // the snapshot's.)
             kept.0.clear();
         }
-        if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes);
+        if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            give_back(snapshot);
         }
     }
 
@@ -5540,7 +5627,13 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self
+            .before
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .map(Snapshot::as_mut_ptr)
+        else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the

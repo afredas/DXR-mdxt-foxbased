@@ -134,6 +134,7 @@ fn lowered_counted(
     let lowered = lowered?;
     Ok(HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,
@@ -273,6 +274,7 @@ fn on_64_lanes(native: &NativeProgram, p: &ir::Program) -> HostShader {
     assert_eq!(lowered.wave_size, Some(64));
     let shader = HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,
@@ -762,6 +764,7 @@ fn lowered_with_wave(
     let lowered = lowered.expect("lower");
     let shader = HostShader {
         stage: HwStage::Cs,
+        ray_queries: Default::default(),
         dxil: lowered.dxil,
         user_data: lowered.user_data,
         samplers: lowered.samplers,

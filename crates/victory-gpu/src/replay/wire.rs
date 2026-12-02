@@ -6,6 +6,8 @@
 pub const VERSION: u32 = 1;
 /// The first bytes of `frame.bin`.
 pub const MAGIC: [u8; 8] = *b"VICFRAME";
+/// The first bytes of a zlib-compressed `frame.bin`.
+pub const COMPRESSED_MAGIC: [u8; 8] = *b"VICFRMZ1";
 
 /// Why bytes could not be read back.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -580,21 +582,46 @@ wire_struct! {
 
 impl Frame {
     pub fn write(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let mut out = MAGIC.to_vec();
-        VERSION.put(&mut out);
-        self.put(&mut out);
+        let mut raw = Vec::new();
+        self.put(&mut raw);
+        let mut out = Vec::with_capacity(raw.len() + 20);
+        if let Some(packed) = crate::zlib::compress(&raw) {
+            out.extend_from_slice(&COMPRESSED_MAGIC);
+            VERSION.put(&mut out);
+            (raw.len() as u32).put(&mut out);
+            (packed.len() as u32).put(&mut out);
+            out.extend(packed);
+        } else {
+            out.extend_from_slice(&MAGIC);
+            VERSION.put(&mut out);
+            out.extend(raw);
+        }
         std::fs::write(path, out)
     }
 
     pub fn read(path: &std::path::Path) -> anyhow::Result<Frame> {
         let bytes = std::fs::read(path)?;
         let mut from = Dec::new(&bytes);
-        if from.take(8)? != MAGIC {
+        let magic = from.take(8)?;
+        if magic != MAGIC && magic != COMPRESSED_MAGIC {
             return Err(Bad("it is not a frame").into());
         }
         if u32::get(&mut from)? != VERSION {
             return Err(Bad("it was made by another version of the recorder").into());
         }
+        let raw = if magic == COMPRESSED_MAGIC {
+            let raw_len = u32::get(&mut from)? as usize;
+            let packed_len = u32::get(&mut from)? as usize;
+            let packed = from.take(packed_len)?;
+            crate::zlib::decompress(packed, raw_len)
+                .ok_or_else(|| Bad("its compressed frame is damaged"))?
+        } else {
+            std::mem::take(&mut from.bytes).to_vec()
+        };
+        if !from.bytes.is_empty() {
+            return Err(Bad("bytes after its end").into());
+        }
+        let mut from = Dec::new(&raw);
         let frame = Frame::get(&mut from)?;
         if !from.bytes.is_empty() {
             return Err(Bad("bytes after its end").into());
@@ -982,5 +1009,42 @@ pub(crate) mod tests {
         assert_eq!(Frame::read(&path).unwrap(), frame);
         std::fs::write(&path, b"VICFRAMEnothing at all").unwrap();
         assert!(Frame::read(&path).is_err());
+    }
+
+    #[test]
+    fn a_compressible_frame_uses_the_compressed_form_and_raw_frames_still_work() {
+        let frame = Frame {
+            adapter: "a compressible adapter name".into(),
+            vendor: 1,
+            device: 2,
+            notes: vec!["a note".into()],
+            heaps: Vec::new(),
+            resources: Vec::new(),
+            roots: vec![(1, Blob(vec![0x5au8; 128 << 10]))],
+            codes: Vec::new(),
+            pipelines: Vec::new(),
+            signatures: Vec::new(),
+            descriptor_heaps: Vec::new(),
+            query_heaps: Vec::new(),
+            lists: Vec::new(),
+            submits: Vec::new(),
+            contents: Vec::new(),
+            presents: Vec::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let compressed_path = dir.path().join("compressed.bin");
+        frame.write(&compressed_path).unwrap();
+        let bytes = std::fs::read(&compressed_path).unwrap();
+        assert_eq!(&bytes[..8], b"VICFRMZ1");
+        assert!(bytes.len() < (128 << 10), "{}", bytes.len());
+        assert_eq!(Frame::read(&compressed_path).unwrap(), frame);
+
+        // The old raw form remains readable.
+        let raw_path = dir.path().join("raw.bin");
+        let mut raw = MAGIC.to_vec();
+        VERSION.put(&mut raw);
+        frame.put(&mut raw);
+        std::fs::write(&raw_path, raw).unwrap();
+        assert_eq!(Frame::read(&raw_path).unwrap(), frame);
     }
 }

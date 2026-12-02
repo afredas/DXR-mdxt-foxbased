@@ -89,6 +89,11 @@ leaves out waits or work can draw another picture and, with wild data, lose
 the device: save work in other programs first. Do not run the title at the
 same time.
 
+`VICTORY_REPLAY_TIMEOUT_MS` limits how long one replay wait may take before
+the replay is stopped with an error (30 seconds by default). Set it to `0` to
+wait without an overall limit. The device-removal check still happens every
+100 ms, so a lost card is reported even when the limit is disabled.
+
 ## What draws a pixel
 
     victory replay <folder> --pixel 1234,567 [--of 1280x720] [--lists 40..80]

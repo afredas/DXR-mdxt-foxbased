@@ -1,12 +1,43 @@
 //! Small D3D12 helpers the recorder and the replayer share.
 
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::E_FAIL;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::{Interface, Result};
 
 use super::wire;
+
+/// How long a replay waits for the card before it gives up.
+const DEFAULT_REPLAY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the wait checks whether the device was removed.
+const REPLAY_WAIT_POLL: Duration = Duration::from_millis(100);
+
+/// The replay wait limit from `VICTORY_REPLAY_TIMEOUT_MS`.
+///
+/// Zero disables the overall limit. The device-removal check still happens
+/// every 100 ms.
+fn replay_wait_limit(spec: Option<&str>) -> Option<Duration> {
+    let Some(spec) = spec else {
+        return Some(DEFAULT_REPLAY_WAIT_TIMEOUT);
+    };
+    let spec = spec.trim();
+    if spec == "0" {
+        return None;
+    }
+    spec.parse::<u64>()
+        .ok()
+        .map(Duration::from_millis)
+        .or(Some(DEFAULT_REPLAY_WAIT_TIMEOUT))
+}
+
+/// Whether the monotonic replay deadline has passed.
+fn replay_wait_expired(started: Instant, now: Instant, limit: Option<Duration>) -> bool {
+    limit.is_some_and(|limit| now.saturating_duration_since(started) >= limit)
+}
 
 /// Lists of our own on a queue, with a fence.
 pub(super) struct Worker {
@@ -82,30 +113,50 @@ impl Worker {
     }
 
     pub(super) fn wait(&self, value: u64) -> Result<()> {
+        let limit = replay_wait_limit(
+            std::env::var("VICTORY_REPLAY_TIMEOUT_MS")
+                .ok()
+                .as_deref(),
+        );
+        let started = Instant::now();
         // SAFETY: our fence and event.
         unsafe {
             if self.fence.GetCompletedValue() < value {
                 self.fence.SetEventOnCompletion(value, self.event)?;
-                // Use finite timeout (100ms) instead of INFINITE to detect GPU hangs/TDR.
-                // If the GPU hangs, WaitForSingleObject would block forever with INFINITE.
-                // With a timeout, we can periodically check GetDeviceRemovedReason().
+                // Poll instead of waiting forever so a lost device and a
+                // genuinely stuck replay are both reported.
                 loop {
-                    let result = WaitForSingleObject(self.event, 100);
+                    let result = WaitForSingleObject(
+                        self.event,
+                        REPLAY_WAIT_POLL.as_millis().min(u32::MAX as u128) as u32,
+                    );
                     match result.0 {
                         0 => break, // WAIT_OBJECT_0 - event signaled
-                        258 => {    // WAIT_TIMEOUT
-                            // Check if device was removed (TDR, driver crash, etc.)
+                        258 => {
+                            // A removed device is the root cause when there is
+                            // one; otherwise the replay may simply be stuck.
                             if self.device.GetDeviceRemovedReason().is_err() {
                                 return Err(windows::core::Error::new(
-                                    windows::Win32::Foundation::E_FAIL.0,
-                                    "GPU device removed (likely TDR or driver crash)".into(),
+                                    E_FAIL,
+                                    "GPU device removed while replaying a frame",
                                 ));
                             }
-                            // Continue waiting
+                            let now = Instant::now();
+                            if replay_wait_expired(started, now, limit) {
+                                let elapsed = now.saturating_duration_since(started);
+                                let timeout = limit.unwrap_or_default();
+                                return Err(windows::core::Error::new(
+                                    E_FAIL,
+                                    format!(
+                                        "GPU replay timed out after {elapsed:.3?} \
+                                         (limit {timeout:.3?}, fence value {value})"
+                                    ),
+                                ));
+                            }
                         }
                         _ => {
                             // WAIT_FAILED or other error
-                            return Err(windows::core::Error::from_win32());
+                            return Err(windows::core::Error::from_thread());
                         }
                     }
                 }
@@ -487,5 +538,39 @@ mod tests {
         assert_eq!(subresources(&d), 48);
         d.dimension = 4;
         assert_eq!(subresources(&d), 8);
+    }
+
+    #[test]
+    fn replay_wait_timeout_is_configurable() {
+        assert_eq!(
+            replay_wait_limit(Some("250")),
+            Some(std::time::Duration::from_millis(250))
+        );
+        assert_eq!(replay_wait_limit(Some("0")), None);
+        assert_eq!(
+            replay_wait_limit(Some("not-a-number")),
+            Some(DEFAULT_REPLAY_WAIT_TIMEOUT)
+        );
+        assert_eq!(replay_wait_limit(None), Some(DEFAULT_REPLAY_WAIT_TIMEOUT));
+    }
+
+    #[test]
+    fn replay_wait_deadline_is_monotonic() {
+        let started = std::time::Instant::now();
+        assert!(!replay_wait_expired(
+            started,
+            started + std::time::Duration::from_millis(99),
+            Some(std::time::Duration::from_millis(100))
+        ));
+        assert!(replay_wait_expired(
+            started,
+            started + std::time::Duration::from_millis(100),
+            Some(std::time::Duration::from_millis(100))
+        ));
+        assert!(!replay_wait_expired(
+            started,
+            started + std::time::Duration::from_secs(60),
+            None
+        ));
     }
 }
